@@ -1,0 +1,409 @@
+=== inference
+> Batch the local model requests.
+I'll group prompts by length so a long input doesn't slow down the short ones.
+~ read  engine/batch.py
+| def batches(jobs, size=8):
+|     jobs.sort(key=lambda j: j.tokens)
+|     for i in range(0, len(jobs), size):
+|         yield jobs[i:i + size]
+$ pytest -q tests/test_batch.py
++ 16 passed in 0.42s
+The final batch can be smaller. No padding jobs are needed.
+> Measure prefill and decode separately.
+I'll start the second timer at the first generated token.
+~ edit  bench/stream.py
+| first = next(stream)
+| t1 = perf_counter()
+| count = sum(1 for _ in stream)
+| t2 = perf_counter()
+| rate = count / (t2 - t1)
+$ python bench/stream.py --repeat 8
++ prefill   7,482 tok/s
++ decode      291 tok/s
+The counter excludes the first token. That keeps queue time out of the decode rate.
+> Fit the KV cache in the free VRAM.
+Each layer needs two tensors per token. I'll reserve space for activations first.
+| def capacity(free, layers, heads, dim):
+|     budget = free - 2 * 1024**3
+|     stride = 2 * layers * heads * dim
+|     return max(0, budget // stride)
+~ dtype  int8   /   batch 1
+$ python inspect_cache.py --dry-run
++ 96 blocks allocated
+I'll cap this at the model's context limit before admitting a request.
+=== reader
+> Stop duplicate chapters on refresh.
+Two refresh workers can see the same missing chapter. I'll put the check in Postgres.
+~ edit  db/chapters.sql
+| CREATE UNIQUE INDEX chapter_key
+| ON chapters (book_id, source_id);
+| INSERT INTO chapters
+|     (book_id, source_id, title)
+| VALUES ($1, $2, $3)
+| ON CONFLICT DO NOTHING
+| RETURNING id;
+$ pytest -q -k concurrent_refresh
++ 2 workers   1 insert   0 duplicates
+> Load the next page without OFFSET.
+The chapter number can repeat in side stories. Use the row id to break ties.
+| SELECT id, title, number
+| FROM chapters
+| WHERE book_id = $1
+|   AND (number, id) > ($2, $3)
+| ORDER BY number, id
+| LIMIT 40;
+~ explain  query plan
++ Index Scan using chapter_order
+I'll send the last pair back as the cursor for the next page.
+> Restore my reading position.
+I'll save a paragraph id and the distance from its top. Font size changes can move a whole chapter.
+~ edit  web/position.ts
+| const anchor = getVisibleBlock()
+| const top = anchor.getBoundingClientRect().top
+| saveProgress({ id: anchor.id, top })
+| await document.fonts.ready
+| anchor.scrollIntoView()
+| window.scrollBy(0, -top)
+$ pnpm test position
++ 6 passed   mobile + desktop
+=== geometry
+> Plot a geodesic on the sphere.
+I'll build a great circle from the initial point and a unit tangent.
+~ write  surfaces/sphere.py
+| def circle(p, v, s):
+|     a = np.cos(s)[:, None]
+|     b = np.sin(s)[:, None]
+|     return a * p + b * v
+| s = np.linspace(0, 2*np.pi, 512)
+| xyz = circle(p, v, s)
+$ python render.py --sphere
++ max radius error  2.22e-16
+The acceleration points inward at every sample.
+> Check the cylinder metric with SymPy.
+The angle and height give orthogonal tangent vectors. Only the angular direction scales with R.
+| x = Matrix([R*cos(u), R*sin(u), z])
+| J = x.jacobian([u, z])
+| g = simplify(J.T * J)
+| assert g == diag(R**2, 1)
+~ simplify  Christoffel symbols
++ 8 entries reduced to zero
+A line in the unrolled plane wraps into a helix when both coordinates change.
+> Unroll the cone before tracing paths.
+I'll scale the polar angle by the sine of the opening half-angle.
+| def flatten(u, phi, alpha):
+|     a = phi * np.sin(alpha)
+|     return u*np.cos(a), u*np.sin(a)
+| x, y = flatten(u, phi, angle)
+| ax.plot(x, y, lw=1.5)
+| ax.set_aspect("equal")
+$ pytest tests/test_cone.py
++ arc lengths agree within 1e-8
+The seam needs a continuous angle across consecutive samples.
+=== embeddings
+> Rank code snippets by similarity.
+I'll normalize once when the index is built. That makes each query a matrix multiply.
+~ edit  search/rank.py
+| import torch.nn.functional as F
+| keys = F.normalize(vectors, dim=-1)
+| def search(query, k=8):
+|     q = F.normalize(query, dim=-1)
+|     scores = keys @ q.T
+|     return scores.topk(k, dim=0)
+$ python evaluate.py --split dev
++ recall@8  0.914   latency  3.8ms
+> Add a 3D view of the embedding space.
+I'll keep the projection seed fixed so the clusters stay put when labels change.
+| from umap import UMAP
+| model = UMAP(n_components=3,
+|              n_neighbors=24,
+|              min_dist=0.08,
+|              random_state=42)
+| xyz = model.fit_transform(keys)
+~ project  12,800 vectors
++ wrote points.parquet
+I'll attach the language and file name to each point for hover labels.
+> Reuse unchanged vectors on the next run.
+The model revision belongs in the cache key. The same source can have different embeddings.
+| from hashlib import blake2b
+| def key(rev, source):
+|     data = (rev + "\0" + source).encode()
+|     return blake2b(data).hexdigest()
+| todo = [s for s in files
+|         if key(rev, s) not in cache]
+$ python index.py --incremental
++ 213 encoded   12,587 reused
+=== mesh
+> Smooth the mesh and pin the boundary.
+I'll compute new positions from a snapshot so vertex order doesn't affect the result.
+~ edit  mesh/smooth.py
+| def relax(p, neighbors, fixed):
+|     out = p.copy()
+|     for i, ids in enumerate(neighbors):
+|         if i in fixed: continue
+|         out[i] = p[ids].mean(axis=0)
+|     return out
+$ pytest -k boundary
++ 48 fixed vertices unchanged
+> Reuse the mass matrix factorization.
+The matrix stays constant across time steps. I'll move the sparse solve setup outside the loop.
+| from scipy.sparse.linalg import factorized
+| solve = factorized(M.tocsc())
+| for n in range(1, steps):
+|     a = solve(-K @ u[n])
+|     u[n+1] = 2*u[n] - u[n-1] + dt*dt*a
+~ run  wave packet / 4,096 steps
++ factorization count  1
+I'll compare the energy trace with the reference solution.
+> Estimate the convergence order.
+Halving the edge length should reduce the L2 error by a factor of four.
+| hs = [0.2, 0.1, 0.05, 0.025]
+| err = np.array([error(h) for h in hs])
+| order = np.log2(err[:-1] / err[1:])
+| print(order.round(3))
+$ python bench/refine.py
++ observed  1.962  1.995  2.003
+The last two refinements are close to second order.
+=== android
+> Make the audio waveform scroll smoothly.
+I'll draw one peak per pixel column. The UI can reuse the same buffer between frames.
+~ edit  ui/Waveform.kt
+| Canvas(modifier.fillMaxSize()) {
+|     val mid = size.height / 2f
+|     peaks.forEachIndexed { i, value ->
+|         val x = i.toFloat()
+|         val h = value * mid
+|         drawLine(tint, Offset(x, mid-h),
+|             Offset(x, mid+h))
+|     }
+| }
++ Compose preview rendered
+> Switch the encoder profile on battery.
+I'll read the charging state when a new segment starts so the current file stays playable.
+| fun profile(charging: Boolean): Profile {
+|     return if (charging) {
+|         Profile.Lossless
+|     } else {
+|         Profile.Compact
+|     }
+| }
+$ ./gradlew testDebugUnitTest
++ 24 tests passed
+Each recording keeps its own format tag for playback.
+> Keep playback state across rotations.
+The player already reports its position. I'll expose a single state flow from the view model.
+~ read  player/Playback.kt
+| val state = player.events
+|     .map { it.toUiState() }
+|     .stateIn(viewModelScope,
+|         SharingStarted.Lazily,
+|         PlaybackState.Idle)
+$ ./gradlew :app:assembleDebug
++ BUILD SUCCESSFUL in 4s
+=== shaders
+> Animate the reactor core in Blender.
+I'll keyframe the emission strength and offset the rings so they pulse in sequence.
+~ edit  factory/reactor.py
+| for i, ring in enumerate(rings):
+|     power = emission(ring)
+|     for f, v in [(0, 2), (24, 9), (48, 2)]:
+|         power.default_value = v
+|         power.keyframe_insert(
+|             "default_value", frame=f+i*4)
+$ blender -b scene.blend -f 24
++ frame 0024   2560 x 1440
+> Add a rim light to the metal housing.
+I'll use the surface angle to keep the center dark and pick out the outside edge.
+| vec3 rim(vec3 n, vec3 eye) {
+|     float v = dot(normalize(n),
+|                   normalize(eye));
+|     float f = 1.0 - clamp(v, 0.0, 1.0);
+|     vec3 blue = vec3(0.1, 0.6, 0.9);
+|     return blue * pow(f, 3.0);
+| }
+~ compile  metal.frag
++ linked   0 warnings
+> Loop the conveyor without a jump.
+I'll move the belt exactly one tile per cycle and skip the duplicated end frame.
+| def phase(frame, period=120):
+|     return (frame % period) / period
+| for f in range(120):
+|     offset[0] = phase(f)
+|     node.keyframe_insert(
+|         "default_value", frame=f)
+$ python checks/loop.py
++ seam delta  0.00833 tiles
+=== particles
+> Speed up the neighbor search.
+I'll put atoms into cells as wide as the cutoff. Only adjacent cells can contain a match.
+~ edit  src/cells.cpp
+| for (int i = 0; i < count; ++i) {
+|     auto c = cell_of(pos[i], cutoff);
+|     bins[c].push_back(i);
+| }
+| for (auto c : adjacent(origin)) {
+|     for (auto j : bins[c])
+|         visit(j);
+| }
+$ ctest -R neighbors
++ pair list matches brute force
+> Compute a radial distribution function.
+The volume of each shell grows with radius. I'll normalize the pair counts by that volume.
+| edges = np.linspace(0, 8, 201)
+| counts, r = np.histogram(dist, edges)
+| shell = 4*np.pi*np.diff(r**3)/3
+| rdf = 2*counts / (n*rho*shell)
+| ax.plot(r[1:], rdf)
+~ read  trajectory / 250 frames
++ saved  rdf.png
+I'll average the equilibrated frames before locating the first peak.
+> Wrap the positions at periodic edges.
+I'll work in fractional coordinates so the same function handles tilted cells.
+| def wrap(x, cell):
+|     frac = np.linalg.solve(cell.T, x.T).T
+|     frac -= np.floor(frac)
+|     return frac @ cell
+| x = wrap(positions, lattice)
+$ pytest -q -k periodic
++ 12 cases passed
+Translations by integer lattice vectors now produce the same coordinates.
+=== vision
+> Sort OCR bubbles in reading order.
+I'll group boxes into rows by their vertical overlap and read each row from right to left.
+~ edit  vision/order.py
+| def arrange(boxes):
+|     rows = group_by_overlap(boxes)
+|     rows.sort(key=lambda r: r.top)
+|     for row in rows:
+|         yield from sorted(row.boxes,
+|             key=lambda b: -b.right)
+$ python preview.py --page 14
++ 19 regions   5 rows
+> Cache translated text for each crop.
+I'll hash the pixels after resizing. Moving the same crop on the page won't invalidate the cache.
+| def translate(crop, lang):
+|     rgb = crop.convert("RGB")
+|     thumb = rgb.resize((96, 96))
+|     key = digest(thumb.tobytes()), lang
+|     if key not in cache:
+|         cache[key] = run_ocr(rgb, lang)
+|     return cache[key]
+~ scan  36 pages
++ 287 cache hits   18 new regions
+> Stop OCR when the reader is idle.
+I'll cancel pending work when the tab is hidden and resume from the current page.
+| document.addEventListener(
+|   "visibilitychange", () => {
+|     if (document.hidden) {
+|       queue.pause()
+|       controller.abort()
+|     } else {
+|       queue.resume(page.index)
+|     }
+|   })
+$ pnpm test idle
++ no background requests
+=== routing
+> Pick the least busy inference worker.
+I'll count queued tokens instead of requests. A long prompt can fill an entire batch.
+~ edit  src/router.rs
+| fn pick(pool: &[Worker]) -> Option<&Worker> {
+|     pool.iter()
+|         .filter(|w| w.ready())
+|         .min_by_key(|w| w.pending_tokens())
+| }
+$ cargo test router
++ 9 passed   0 failed
+An empty pool returns None, so the caller can retry later.
+> Stream tokens without buffering lines.
+I'll forward each complete event as soon as the decoder emits it.
+| async fn relay(mut rx: Receiver<Token>,
+|                tx: Sender<Token>) {
+|     while let Some(tok) = rx.recv().await {
+|         if tx.send(tok).await.is_err() {
+|             break;
+|         }
+|     }
+| }
+~ test  disconnect during decode
++ producer released after 1 tick
+> Track latency by model name.
+I'll record the first chunk separately from the total duration.
+| let start = Instant::now();
+| if let Some(head) = stream.next().await {
+|     let elapsed = start.elapsed();
+|     metrics.first_token.observe(
+|         elapsed.as_secs_f64());
+|     send(head).await?;
+| }
+$ cargo bench --bench first_token
++ median  42ms   p95  87ms
+=== catalog
+> Replace the JDBC string concatenation.
+I'll bind the search term and the page limit separately.
+~ edit  dao/BookDao.java
+| var sql = "SELECT title FROM books "
+|     + "WHERE author = ? LIMIT ?";
+| try (var ps = db.prepareStatement(sql)) {
+|     ps.setString(1, author);
+|     ps.setInt(2, limit);
+|     return readTitles(ps);
+| }
+$ ./gradlew test --tests BookDaoTest
++ 14 tests passed
+> Make book imports transactional.
+The service owns the entire import. I'll keep chapter writes inside the same transaction.
+| @Transactional
+| public Book save(Draft draft) {
+|     var book = books.save(draft.book());
+|     var items = draft.chaptersFor(book);
+|     chapters.saveAll(items);
+|     return book;
+| }
+~ simulate  rollback on invalid chapter
++ 0 partial imports
+> Fix the extra query for every author.
+I'll fetch the author with the book and check the statement count.
+| @Query("""
+|     select b from Book b
+|     join fetch b.author
+|     where b.id in :ids
+|     """)
+| List<Book> loadAll(Set<Long> ids);
+$ ./gradlew test --tests FetchPlanTest
++ 50 books   1 SQL statement
+The chapter collection stays lazy until the reader opens a book.
+=== training
+> Add two edit tokens to the tokenizer.
+I'll resize the input embeddings after extending the vocabulary.
+~ edit  train/setup.py
+| extra = ["<undo>", "<reset>"]
+| added = tokenizer.add_tokens(extra,
+|     special_tokens=True)
+| if added:
+|     model.resize_token_embeddings(
+|         len(tokenizer))
+$ python tests/roundtrip.py
++ 2 new ids   decoding verified
+I'll keep a copy of the original vocabulary for the baseline.
+> Ignore prompt tokens in the loss.
+The labels should start at the assistant boundary. Padding needs the same ignore index.
+| labels = ids.clone()
+| labels[attention_mask == 0] = -100
+| for row, start in enumerate(offsets):
+|     labels[row, :start] = -100
+| loss = model(input_ids=ids,
+|              labels=labels).loss
+~ check  supervised positions
++ 3,892 active tokens
+> Compare the two checkpoints fairly.
+I'll reuse the evaluation split and keep the decoding settings fixed.
+| for ckpt in ["base", "adapter"]:
+|     model = load(ckpt)
+|     scores = []
+|     for task in suite:
+|         pred = generate(model, task,
+|                         temperature=0)
+|         scores.append(check(pred, task))
+|     report(ckpt, scores)
+$ python eval.py --seed 42
++ 512 paired results written

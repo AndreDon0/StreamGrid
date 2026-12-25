@@ -1,0 +1,6 @@
+.DS_Store
+/StreamGrid.app/
+/.build/
+/.venv/
+__pycache__/
+*.pyc
